@@ -1,0 +1,9 @@
+{
+  "_how": "Tickers StacknStep currently holds (from the Scorecard). Add or remove a line when we open or close a position. Dashboards show a WE HOLD badge on these.",
+  "updated": "2027-01-02",
+  "positions": [
+    {"ticker": "BTC", "note": "Bitcoin"},
+    {"ticker": "MSTR", "note": "Strategy"},
+    {"ticker": "ASST", "note": "Strive, shares + 2029 calls"}
+  ]
+}

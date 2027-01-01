@@ -5,7 +5,8 @@ returns table. Data: Yahoo Finance daily closes (dividend-adjusted).
 """
 import datetime as dt
 
-from common import yahoo, page, now_str, ms, pct, esc
+from common import (yahoo, page, now_str, ms, pct, esc, ago, ytd_base, prev_snapshot, save_snapshot, changes_box,
+                    since_label, positions, hold_badge)
 
 SECTORS = [("XLK", "Tech"), ("XLC", "Communications"), ("XLY", "Consumer Disc."), ("XLF", "Financials"),
            ("XLV", "Health Care"), ("XLI", "Industrials"), ("XLE", "Energy"), ("XLB", "Materials"),
@@ -15,6 +16,24 @@ THEMES = [("SMH", "Semiconductors"), ("IGV", "Software"), ("XBI", "Biotech"), ("
           ("TAN", "Solar"), ("ARKK", "Innovation (ARK)"), ("IBIT", "Bitcoin ETF"), ("WGMI", "Bitcoin miners"),
           ("IWM", "Small caps"), ("QQQ", "Nasdaq 100")]
 MACRO = [("^VIX", "VIX"), ("^TNX", "10-yr yield"), ("DX-Y.NYB", "US dollar"), ("GC=F", "Gold"), ("BTC-USD", "Bitcoin")]
+# Largest holdings per ETF (approximate, refresh a couple of times a year). Used for "names to look at" in
+# groups that are leading or turning up. IBIT / IWM are skipped (single asset / too broad).
+HOLDINGS = {
+    "XLK": "NVDA AAPL MSFT AVGO ORCL CRM CSCO AMD PLTR IBM", "XLC": "META GOOGL NFLX TMUS DIS T VZ CMCSA EA TTWO",
+    "XLY": "AMZN TSLA HD MCD BKNG TJX LOW SBUX NKE ORLY", "XLF": "BRK-B JPM V MA BAC WFC GS MS AXP SCHW",
+    "XLV": "LLY JNJ ABBV UNH MRK ABT TMO ISRG AMGN BSX", "XLI": "GE CAT RTX UBER GEV BA HON UNP ETN DE",
+    "XLE": "XOM CVX COP WMB EOG KMI SLB PSX MPC OKE", "XLB": "LIN SHW ECL APD NEM FCX CTVA MLM VMC NUE",
+    "XLP": "COST WMT PG KO PM PEP MDLZ MO CL TGT", "XLU": "NEE SO CEG DUK VST AEP SRE D EXC XEL",
+    "XLRE": "PLD AMT WELL EQIX SPG O DLR PSA CCI CBRE", "SMH": "NVDA TSM AVGO AMD ASML MU QCOM AMAT LRCX KLAC",
+    "IGV": "ORCL MSFT CRM PLTR INTU NOW ADBE PANW CRWD APP", "XBI": "EXAS INSM ALNY SRPT VRTX NTRA UTHR BMRN IONS NBIX",
+    "GDX": "NEM AEM WPM B FNV GFI KGC AU RGLD PAAS", "ITA": "GE RTX BA HWM LMT TDG GD NOC AXON LHX",
+    "URA": "CCJ NXE UEC DNN LEU UUUU SMR", "KRE": "CFG HBAN RF TFC MTB FHN EWBC WBS ZION WAL",
+    "XHB": "DHI LEN PHM NVR TOL BLDR LII TT JCI MAS", "TAN": "FSLR ENPH NXT RUN SEDG ARRY CSIQ SHLS",
+    "ARKK": "TSLA COIN ROKU HOOD PLTR CRSP SHOP RBLX TEM AMD", "WGMI": "IREN CIFR MARA RIOT CLSK WULF HUT CORZ BTDR",
+    "QQQ": "NVDA MSFT AAPL AMZN AVGO META GOOGL TSLA NFLX COST",
+}
+OFFENSE = ["XLK", "XLY", "XLC", "SMH", "IGV", "ARKK"]
+DEFENSE = ["XLP", "XLU", "XLV", "XLRE"]
 QUAD = {"Leading": "#2ecc71", "Weakening": "#ffc53d", "Lagging": "#ff5a5f", "Improving": "#4c9bff"}
 
 
@@ -66,7 +85,8 @@ def build():
     spy = yahoo("SPY")
     last = spy[-1][0]
     allt = SECTORS + THEMES
-    rows, rrg, heat, rel_lines = [], [], [], {}
+    rows, rrg, heat, rel_lines, rots, sers = [], [], [], {}, {}, {}
+    held = positions()
     spy_w = weekly(spy)
     wk_ends = [d for d, _ in spy_w][-9:]
     for tk, name in allt:
@@ -82,15 +102,14 @@ def build():
         sp = [(d, x) for d, _, x in al]
         r = {}
         for lab, days in (("1W", 7), ("1M", 30), ("3M", 91), ("1Y", 365)):
-            from common import ago
             a, b = pct(ser[-1][1], ago(ser, days)), pct(sp[-1][1], ago(sp, days))
             r[lab] = a
             r[lab + "rel"] = None if a is None or b is None else a - b
-        from common import ytd_base
         r["YTD"] = pct(ser[-1][1], ytd_base(ser))
         vals = [c for _, c in ser]
         m50, m200 = sma_list(vals, 50)[-1], sma_list(vals, 200)[-1]
         rot = rotation(al)
+        rots[tk], sers[tk] = rot, al
         x, y = rot[-1][1], rot[-1][2]
         q = quad(x, y)
         q_prev = quad(rot[-6][1], rot[-6][2])
@@ -119,11 +138,9 @@ def build():
     for tk, name in MACRO:
         try:
             s = yahoo(tk, "1y")
-            from common import ago
             macro.append(dict(tk=tk, name=name, v=s[-1][1], w=pct(s[-1][1], ago(s, 7)), m=pct(s[-1][1], ago(s, 30))))
         except Exception as e:   # noqa: BLE001
             print(f"  ! macro {tk}: {e}")
-    from common import ago, ytd_base
     spy_vals = [c for _, c in spy]
     spy_200 = sma_list(spy_vals, 200)[-1]
     spy_card = dict(v=spy[-1][1], w=pct(spy[-1][1], ago(spy, 7)), m=pct(spy[-1][1], ago(spy, 30)),
@@ -160,19 +177,113 @@ def build():
         regime = "calm" if vix["v"] < 16 else "normal" if vix["v"] < 22 else "stressed" if vix["v"] < 30 else "panicked"
         bullets.append(f"<b>Volatility:</b> VIX at {vix['v']:.1f} ({regime}).")
 
-    def fp(v, rel=False):
+    # ---- plain English, 3 lines
+    def avg_rel(tks):
+        xs = [r["1Mrel"] for r in rows if r["tk"] in tks and r["1Mrel"] is not None]
+        return sum(xs) / len(xs) if xs else 0
+    tone = ("Stocks are in an uptrend" if spy_card["above200"] and up50 >= 6 else
+            "Stocks are in an uptrend, but fewer groups are joining in" if spy_card["above200"] else
+            "Stocks are in a downtrend" if up50 <= 3 else "Stocks are below their long-term trend")
+    line1 = (f"{tone}: the S&P 500 is {abs(spy_card['gap200']):.0%} {'above' if spy_card['above200'] else 'below'} its 200-day average "
+             f"and {up50} of 11 sectors are above their 50-day.")
+    off, dfn = avg_rel(OFFENSE), avg_rel(DEFENSE)
+    if off - dfn > 0.015:
+        line2 = "Investors are taking risk: growth groups (tech, semis, software) are beating the safe ones (staples, utilities, health care) this month."
+    elif dfn - off > 0.015:
+        line2 = "Money is hiding in safety: staples, utilities and health care are beating tech and growth this month."
+    else:
+        line2 = "No clear risk-on or risk-off tilt this month: growth and safe groups are moving about the same."
+    imp = sorted([r for r in rows if r["q"] == "Improving"], key=lambda r: r["1Wrel"] or -9, reverse=True)
+    lead = sorted([r for r in rows if r["q"] == "Leading"], key=lambda r: r["1Mrel"] or -9, reverse=True)
+    if imp:
+        line3 = (f"Watch {imp[0]['name']}" + (f" and {imp[1]['name']}" if len(imp) > 1 else "")
+                 + ": starting to beat the market after lagging." + (f" Still leading: {', '.join(r['name'] for r in lead[:3])}." if lead else ""))
+    else:
+        line3 = ("Leaders right now: " + ", ".join(r["name"] for r in lead[:3]) + ".") if lead else "No group is clearly leading the market right now."
+    plain = f'<div class="plain"><p>① {line1}</p><p>② {line2}</p><p>③ {line3}</p></div>'
+
+    # ---- what changed since the last update
+    prev_run, prev = prev_snapshot("market")
+    last_d = spy[-1][0]
+    prev_d = dt.date.fromisoformat(prev["date"]) if prev else spy[-2][0]
+    def at_or_before(seq, d, idx=0):
+        best = None
+        for item in seq:
+            if item[0] <= d:
+                best = item
+            else:
+                break
+        return best
+    chg, moves = [], []
+    names = {t: n for t, n in SECTORS + THEMES}
+    for tk, rot in rots.items():
+        old = at_or_before(rot, prev_d)
+        if old and old[0] < rot[-1][0]:
+            q0, q1 = quad(old[1], old[2]), quad(rot[-1][1], rot[-1][2])
+            if q0 != q1:
+                chg.append(f"<b>{names[tk]}</b> ({tk}) moved from {q0} into <b style='color:{QUAD[q1]}'>{q1}</b>.")
+        o = at_or_before(sers[tk], prev_d)
+        if o and o[0] < sers[tk][-1][0]:
+            c1, s1 = sers[tk][-1][1], sers[tk][-1][2]
+            moves.append((tk, (c1 / o[1] - 1) - (s1 / o[2] - 1)))
+    sp0 = at_or_before(spy, prev_d)
+    if sp0 and sp0[0] < last_d:
+        chg.insert(0, f"S&P 500 <b class='{'up' if spy[-1][1] >= sp0[1] else 'dn'}'>{spy[-1][1] / sp0[1] - 1:+.1%}</b> since then.")
+        old200 = sma_list([c for d, c in spy if d <= sp0[0]], 200)[-1]
+        if (sp0[1] > old200) != spy_card["above200"]:
+            chg.insert(1, "<b class='up'>S&P 500 moved back above its 200-day average.</b>" if spy_card["above200"]
+                       else "<b class='dn'>S&P 500 fell below its 200-day average.</b>")
+    if moves:
+        moves.sort(key=lambda x: x[1])
+        chg.append("Best vs the S&P since then: " + ", ".join(f"{names[t]} {m * 100:+.1f} pts" for t, m in moves[::-1][:2])
+                   + ". Worst: " + ", ".join(f"{names[t]} {m * 100:+.1f} pts" for t, m in moves[:2]) + ".")
+    if vix:
+        vx = yahoo("^VIX", "1y")
+        v0 = at_or_before(vx, prev_d)
+        if v0 and (v0[1] < 20) != (vix["v"] < 20):
+            chg.append(f"VIX {'rose above' if vix['v'] >= 20 else 'fell below'} 20 ({v0[1]:.1f} → {vix['v']:.1f}).")
+    save_snapshot("market", dict(date=last_d.isoformat()))
+    changes = changes_box(chg, since_label(prev_run))
+
+    # ---- names to look at inside groups that are leading or turning up
+    look = ""
+    for r in sorted([r for r in rows if r["q"] in ("Leading", "Improving")], key=lambda r: (r["q"] != "Leading", -(r["1Mrel"] or 0))):
+        hs = HOLDINGS.get(r["tk"])
+        if not hs:
+            continue
+        perf = []
+        for h in hs.split():
+            try:
+                hp = yahoo(h, "3mo")
+                perf.append((h, pct(hp[-1][1], ago(hp, 30))))
+            except Exception as e:   # noqa: BLE001
+                print(f"  ! holding {h}: {e}")
+        perf = [x for x in perf if x[1] is not None]
+        perf.sort(key=lambda x: x[1], reverse=True)
+        mine = [x for x in perf if x[0] in held and x not in perf[:3]]
+        items = "".join(f"<div style='display:flex;justify-content:space-between'><span><b>{h}</b>{hold_badge(h, held)}</span>"
+                        f"<span class='{'up' if v >= 0 else 'dn'}'>{v:+.1%}</span></div>" for h, v in perf[:3] + mine)
+        look += (f"<div class='card'><div class='k' style='color:{QUAD[r['q']]}'>{r['q']}</div>"
+                 f"<div style='font-weight:800;font-size:16px;margin:2px 0 8px'>{esc(r['name'])} <span style='color:var(--dim);font-weight:600'>{r['tk']}</span>{hold_badge(r['tk'], held)}</div>"
+                 f"{items}<div class='n' style='margin-top:6px'>Best 1-month moves among its biggest holdings</div></div>")
+    qlist = "".join(
+        f"<div><div class='k' style='color:{QUAD[q]}'>{q}</div><div style='font-size:13.5px;margin-top:4px'>"
+        + (", ".join(f"{r['name']}" for r in rows if r["q"] == q) or "—") + "</div></div>"
+        for q in ("Leading", "Improving", "Weakening", "Lagging"))
+
+    def fp(v, rel=False, hm=False):
         if v is None:
-            return '<td data-v="-999">—</td>'
+            return f'<td data-v="-999" class="{"hm" if hm else ""}">—</td>'
         x = v * 100
-        cls = "up" if x > 0 else "dn" if x < 0 else ""
+        cls = ("up" if x > 0 else "dn" if x < 0 else "") + (" hm" if hm else "")
         return f'<td data-v="{x:.2f}" class="{cls}">{x:+.1f}{" pts" if rel else "%"}</td>'
 
     trs = "".join(
-        f"<tr data-tk='{r['tk']}'><td class='l'><b>{r['tk']}</b> <span style='color:var(--dim)'>{esc(r['name'])}</span></td>"
-        f"<td class='l'>{r['group']}</td><td class='l' data-v='{['Leading','Improving','Weakening','Lagging'].index(r['q'])}'>"
+        f"<tr data-tk='{r['tk']}'><td class='l'><b>{r['tk']}</b>{hold_badge(r['tk'], held)} <span style='color:var(--dim)'>{esc(r['name'])}</span></td>"
+        f"<td class='l hm'>{r['group']}</td><td class='l' data-v='{['Leading','Improving','Weakening','Lagging'].index(r['q'])}'>"
         f"<span class='pill' style='color:{QUAD[r['q']]};border-color:{QUAD[r['q']]}55'>{r['q']}</span></td>"
-        + fp(r["1W"]) + fp(r["1Wrel"], True) + fp(r["1M"]) + fp(r["1Mrel"], True) + fp(r["3M"]) + fp(r["3Mrel"], True)
-        + fp(r["YTD"]) + fp(r["1Y"]) + f"<td>{'✓' if r['above50'] else '·'}</td><td>{'✓' if r['above200'] else '·'}</td></tr>"
+        + fp(r["1W"], hm=True) + fp(r["1Wrel"], True) + fp(r["1M"], hm=True) + fp(r["1Mrel"], True) + fp(r["3M"], hm=True) + fp(r["3Mrel"], True)
+        + fp(r["YTD"], hm=True) + fp(r["1Y"], hm=True) + f"<td class='hm'>{'✓' if r['above50'] else '·'}</td><td class='hm'>{'✓' if r['above200'] else '·'}</td></tr>"
         for r in sorted(rows, key=lambda r: r["1Mrel"] or -9, reverse=True))
 
     def hcell(v):
@@ -182,9 +293,10 @@ def build():
         col = f"rgba(76,155,255,{0.15 + 0.6 * a:.2f})" if v > 0 else f"rgba(255,90,95,{0.15 + 0.6 * a:.2f})"
         return f"<td style='background:{col};text-align:center'>{v:+.1f}</td>"
 
-    wk_labels = "".join(f"<th style='text-align:center'>wk to {d.strftime('%b %-d')}</th>" for d in wk_ends[1:])
+    wk_labels = "".join(f"<th style='text-align:center'>{'This week' if i == 0 else 'wk to ' + d.strftime('%b %-d')}</th>"
+                        for i, d in enumerate(wk_ends[1:][::-1]))   # newest week first
     hrows = "".join(f"<tr><td class='l'><b>{h['tk']}</b> <span style='color:var(--dim)'>{esc(h['name'])}</span></td>"
-                    + "".join(hcell(v) for v in h["cells"]) + "</tr>"
+                    + "".join(hcell(v) for v in h["cells"][::-1]) + "</tr>"
                     for h in sorted(heat, key=lambda h: (h["group"] != "Sector", -(h["cells"][-1] or -99))))
 
     def card(k, v, n, cls=""):
@@ -198,6 +310,8 @@ def build():
 
     data = dict(rrg=rrg, rel=rel_lines, quad=QUAD)
     body = f"""
+{plain}
+{changes}
 <div class="grid g6">{cards}</div>
 <div class="read"><div class="k">This week's read · written from the numbers, same rules every update</div><ul>{''.join(f'<li>{b}</li>' for b in bullets)}</ul></div>
 
@@ -206,22 +320,28 @@ def build():
 Groups tend to rotate clockwise: Improving → Leading → Weakening → Lagging.</p>
 <div class="btns" id="grp"><button class="btn on" data-g="Sector">Sectors</button><button class="btn" data-g="Theme">Themes</button><button class="btn" data-g="All">All</button></div>
 <div class="chart" id="rrg"></div>
+<div class="card" style="margin-top:10px"><div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(200px,1fr))">{qlist}</div></div>
+
+<h2>Names to look at</h2>
+<p class="sub">Inside each group that's leading or turning up: the best 1-month performers among its biggest holdings. A starting list for research, not picks.</p>
+<div class="grid g3">{look or '<div class="card">No group is leading or turning up right now.</div>'}</div>
 
 <h2>Weekly scorecard vs the S&P</h2>
-<p class="sub">Each cell = that week's return minus SPY's, in percentage points. Blue = beat the market, red = lagged.</p>
-<div class="tbl"><table><thead><tr><th>Group</th>{wk_labels}</tr></thead><tbody>{hrows}</tbody></table></div>
+<p class="sub">Newest week on the left. Each cell = that week's return minus SPY's, in percentage points. Blue = beat the market, red = lagged.</p>
+<p class="swipe">Swipe the table sideways →</p><div class="tbl"><table><thead><tr><th>Group</th>{wk_labels}</tr></thead><tbody>{hrows}</tbody></table></div>
 
 <h2>Every group</h2>
 <p class="sub">Click a header to sort. Click a row to chart it against the S&P. "pts" = percentage points ahead of or behind SPY.</p>
-<div class="tbl"><table class="sort" id="tbl"><thead><tr><th>Group</th><th class="l">Type</th><th class="l">Quadrant</th><th>1W</th><th>1W vs SPY</th><th>1M</th><th>1M vs SPY</th>
-<th>3M</th><th>3M vs SPY</th><th>YTD</th><th>1Y</th><th>&gt;50d</th><th>&gt;200d</th></tr></thead><tbody>{trs}</tbody></table></div>
+<p class="swipe">Phone view hides some columns. Turn sideways for all of them.</p><div class="tbl"><table class="sort" id="tbl"><thead><tr><th>Group</th><th class="l hm">Type</th><th class="l">Quadrant</th><th class="hm">1W</th><th>1W vs SPY</th><th class="hm">1M</th><th>1M vs SPY</th>
+<th class="hm">3M</th><th>3M vs SPY</th><th class="hm">YTD</th><th class="hm">1Y</th><th class="hm">&gt;50d</th><th class="hm">&gt;200d</th></tr></thead><tbody>{trs}</tbody></table></div>
 <h2 id="relh">Relative to the S&P, last 12 months</h2><p class="sub" id="rels">Pick a row above. Line going up = beating SPY.</p>
 <div class="chart" id="relc"></div>
 <p class="sub" style="margin-top:22px">Sources: Yahoo Finance (dividend-adjusted daily closes). ETFs stand in for each group:
 {', '.join(f'{t} = {n}' for t, n in SECTORS + THEMES)}.</p>
 """
     js = r"""
-function rrgChart(host,pts){host.innerHTML='';const W=1000,H=560,L=40,R=20,T=20,B=36;
+function rrgChart(host,pts){host.innerHTML='';const cw=host.clientWidth-24,W=cw>0?Math.max(320,Math.min(1000,cw)):1000,
+ H=W<640?Math.round(W*0.95):Math.round(W*0.56),L=W<640?26:40,R=20,T=20,B=36,DR=W<640?6:7,FS=W<640?11:13;
  const svg=svgEl('svg',{viewBox:`0 0 ${W} ${H}`},host);const all=pts.flatMap(p=>[[p.x,p.y],...p.trail]);
  let dx=Math.max(1.5,...all.map(a=>Math.abs(a[0]-100)))*1.12,dy=Math.max(1.5,...all.map(a=>Math.abs(a[1]-100)))*1.12;
  const X=x=>L+(W-L-R)*(x-(100-dx))/(2*dx),Y=y=>T+(H-T-B)*(1-(y-(100-dy))/(2*dy));
@@ -237,11 +357,11 @@ function rrgChart(host,pts){host.innerHTML='';const W=1000,H=560,L=40,R=20,T=20,
  pts.forEach(p=>{const c=DATA.quad[p.q];const tr=[...p.trail];
   svgEl('path',{d:tr.map((a,i)=>(i?'L':'M')+X(a[0])+' '+Y(a[1])).join(''),fill:'none',stroke:c,'stroke-width':1.6,opacity:.55},svg);
   tr.slice(0,-1).forEach(a=>svgEl('circle',{cx:X(a[0]),cy:Y(a[1]),r:2.5,fill:c,opacity:.5},svg));
-  const dot=svgEl('circle',{cx:X(p.x),cy:Y(p.y),r:7,fill:c,stroke:'#000',"stroke-width":1.5},svg);
-  const t=svgEl('text',{x:X(p.x)+10,y:Y(p.y)+4,fill:'#ececf0','font-size':13,'font-weight':600},svg);t.textContent=p.tk;
-  dot.addEventListener('mousemove',ev=>{const r=host.getBoundingClientRect();tip.innerHTML=`<b>${p.tk}</b> ${p.name}<br><span style="color:${c}">${p.q}</span>`;
-   tip.style.display='block';tip.style.left=(ev.clientX-r.left+14)+'px';tip.style.top=(ev.clientY-r.top-10)+'px'});
-  dot.addEventListener('mouseleave',()=>tip.style.display='none')});}
+  const dot=svgEl('circle',{cx:X(p.x),cy:Y(p.y),r:DR,fill:c,stroke:'#000',"stroke-width":1.5},svg);
+  const t=svgEl('text',{x:X(p.x)+10,y:Y(p.y)+4,fill:'#ececf0','font-size':FS,'font-weight':600},svg);t.textContent=p.tk;
+  const show=ev=>{const r=host.getBoundingClientRect();tip.innerHTML=`<b>${p.tk}</b> ${p.name}<br><span style="color:${c}">${p.q}</span>`;
+   tip.style.display='block';tip.style.left=(ev.clientX-r.left+14)+'px';tip.style.top=(ev.clientY-r.top-10)+'px'};
+  dot.addEventListener('mousemove',show);dot.addEventListener('click',show);dot.addEventListener('mouseleave',()=>tip.style.display='none')});}
 function drawRRG(g){rrgChart($('#rrg'),DATA.rrg.filter(p=>g=='All'||p.group==g))}
 drawRRG('Sector');document.querySelectorAll('#grp .btn').forEach(b=>b.onclick=()=>{document.querySelectorAll('#grp .btn').forEach(x=>x.classList.remove('on'));b.classList.add('on');drawRRG(b.dataset.g)});
 function drawRel(tk){const row=DATA.rrg.find(p=>p.tk==tk);$('#relh').textContent=`${tk} (${row.name}) relative to the S&P, last 12 months`;

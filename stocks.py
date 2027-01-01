@@ -6,7 +6,8 @@ Score = weighted percentile rank inside this watchlist, so it says "better or wo
 """
 import datetime as dt
 
-from common import fetch, yahoo, page, now_str, pct, esc, SEC_UA
+from common import (fetch, yahoo, page, now_str, pct, esc, ms, SEC_UA, prev_snapshot, save_snapshot, changes_box,
+                    since_label, positions, hold_badge)
 
 WATCHLIST = [
     ("NVDA", "AI chips"), ("AVGO", "AI chips"), ("AMD", "AI chips"), ("MRVL", "AI chips"), ("MU", "Memory"),
@@ -17,7 +18,11 @@ WATCHLIST = [
 ]
 # Share counts the SEC feed can't give us (multi-class reporting). Update once a year from the 10-K.
 SHARE_OVERRIDE = {"V": (1.93e9, "Visa reports shares by class only; we use ~1.93B as-converted class A shares from its 10-K.")}
-NOT_SCORED = {"MSTR": "Bitcoin treasury company: its value is the bitcoin it holds, not its cash flow."}
+NOT_SCORED = {"MSTR": "Bitcoin treasury company: its value is the bitcoin it holds, not its cash flow.",
+              "ASST": "Bitcoin treasury company: its value is the bitcoin it holds, not its cash flow."}
+# Tickers members asked for (added at the monthly update). Format: ("TICKER", "Group"). No member names here.
+MEMBER_REQUESTS = []
+NOT_STOCKS = {"BTC", "ETH", "SOL"}   # positions.json entries that aren't stocks
 
 REV = ["RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues", "SalesRevenueNet",
        "RevenueFromContractWithCustomerIncludingAssessedTax", "RevenuesNetOfInterestExpense"]
@@ -127,9 +132,11 @@ def at(series, end, tol=20):
 def company(tk, cik):
     facts = fetch(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json", f"sec_{tk}", ua=SEC_UA,
                   max_age_h=20)["facts"]
-    rev_q = quarters(entries(facts, REV))
+    rev_rows = entries(facts, REV)
+    rev_q = quarters(rev_rows)
     if len(rev_q) < 8:
         return None
+    filed = max(f for s, e, v, f in rev_rows if s and 80 <= (e - s).days <= 380)
     gp_rows = entries(facts, GP)
     gp_q = quarters(gp_rows) if gp_rows else []
     if not gp_q:
@@ -154,7 +161,7 @@ def company(tk, cik):
     _, debt = latest_instant(entries(facts, DEBT))
     _, debt_c = latest_instant(entries(facts, DEBT_CUR))
     sh_rows = entries(facts, SHARES, "shares")
-    sh3 = [(e, v) for s, e, v, _ in sh_rows if s and 80 <= (e - s).days <= 100]
+    sh3 = sorted((e, v) for s, e, v, _ in sh_rows if s and 80 <= (e - s).days <= 120)
     shares = max(sh3)[1] if sh3 else None
     if tk in SHARE_OVERRIDE:
         shares = SHARE_OVERRIDE[tk][0]
@@ -179,7 +186,51 @@ def company(tk, cik):
                          m=None if f is None else round(f / v * 100, 1)))
     return dict(period=last, rev=rev, rev_g=pct(rev, rev_prev), gp=gp, fcf=fcf, fcf_g=pct(fcf, fcf_prev) if fcf_prev and fcf_prev > 0 else None,
                 ni=ni, cash=(cash or 0) + (sti or 0), debt=(debt or 0) + (debt_c or 0) if debt is not None else (debt_c or 0),
-                shares=shares, hist=hist)
+                shares=shares, hist=hist, filed=filed, rev_t=rev_t, fcf_t=fcf_t, sh_q=sh3)
+
+
+SPLITS = [2, 3, 4, 5, 8, 10, 15, 20, 25, 40, 50]
+
+
+def split_fix(sh):
+    """Older filings can report pre-split share counts; scale them to today's basis."""
+    if not sh:
+        return []
+    out, factor = [sh[-1]], 1.0
+    for i in range(len(sh) - 1, 0, -1):
+        r = sh[i][1] / sh[i - 1][1]
+        if r > 1.6:
+            factor *= min(SPLITS, key=lambda k: abs(k - r))
+        elif r < 0.625:
+            factor /= min(SPLITS, key=lambda k: abs(k - 1 / r))
+        out.append((sh[i - 1][0], sh[i - 1][1] * factor))
+    return out[::-1]
+
+
+def own_history(tk, c, cur_val, use_fcf):
+    """How cheap is it vs its own past? Percentile of today's FCF yield (or sales yield) in the last ~10 years."""
+    try:
+        px = yahoo(tk, "10y", "1wk", raw=True)
+    except Exception as e:   # noqa: BLE001
+        print(f"  ! {tk} price history: {e}")
+        return None
+    sh = split_fix(c["sh_q"])
+    base = c["fcf_t"] if use_fcf else c["rev_t"]
+    hist = []
+    for e, v in base:
+        p = next((v2 for d2, v2 in reversed(px) if d2 <= e), None)
+        if tk in SHARE_OVERRIDE:
+            n = SHARE_OVERRIDE[tk][0]
+        else:
+            n = next((v2 for d2, v2 in reversed(sh) if d2 <= e + dt.timedelta(days=10) and (e - d2).days < 200), None)
+        if p and n:
+            hist.append((e, v / (p * n)))
+    if len(hist) < 12 or cur_val is None:
+        return None
+    vals = [v for _, v in hist]
+    pctl = round(100 * sum(1 for v in vals if v < cur_val) / len(vals))
+    return dict(metric="FCF yield" if use_fcf else "Sales yield (1 ÷ P/S)", pct=pctl, since=hist[0][0].year,
+                pts=[[ms(e), round(v * 100, 2)] for e, v in hist], cur=round(cur_val * 100, 2))
 
 
 def pctrank(vals, v):
@@ -192,32 +243,57 @@ def pctrank(vals, v):
 def build():
     tick = fetch("https://www.sec.gov/files/company_tickers.json", "sec_tickers", ua=SEC_UA, max_age_h=72)
     cik = {r["ticker"]: int(r["cik_str"]) for r in tick.values()}
+    held = positions()
+    wl = list(WATCHLIST)
+    have = {t for t, _ in wl}
+    for t, g in MEMBER_REQUESTS:
+        if t not in have:
+            wl.append((t, g))
+            have.add(t)
+    for t in held:
+        if t not in have and t not in NOT_STOCKS:
+            wl.append((t, "Our position"))
+            have.add(t)
+    requested = {t for t, _ in MEMBER_REQUESTS}
     rows = []
-    for tk, group in WATCHLIST:
+    for tk, group in wl:
         try:
-            c = company(tk, cik[tk])
             px = yahoo(tk, "1y")
         except Exception as e:   # noqa: BLE001
             print(f"  ! {tk}: {e}")
             continue
+        try:
+            c = company(tk, cik[tk]) if tk in cik else None
+        except Exception as e:   # noqa: BLE001
+            print(f"  ! {tk} SEC: {e}")
+            c = None
         if not c:
-            print(f"  ! {tk}: not enough filings")
-            continue
+            if tk not in held and tk not in requested:
+                print(f"  ! {tk}: not enough filings")
+                continue
+            NOT_SCORED.setdefault(tk, "Not enough SEC filings to score yet.")
+            c = dict(period=None, rev=None, rev_g=None, gp=None, fcf=None, fcf_g=None, ni=None, cash=0, debt=0,
+                     shares=None, hist=[], filed=None, rev_t=[], fcf_t=[], sh_q=[])
         price = px[-1][1]
         hi = max(v for _, v in px)
         mcap = price * c["shares"] if c["shares"] else None
         r = dict(tk=tk, group=group, price=price, off_high=price / hi - 1, ret1y=pct(price, px[0][1]), mcap=mcap, **c)
-        r["gm"] = c["gp"] / c["rev"] if c["gp"] else None
-        r["fcf_m"] = c["fcf"] / c["rev"] if c["fcf"] is not None else None
-        r["ni_m"] = c["ni"] / c["rev"] if c["ni"] is not None else None
+        rv = c["rev"]
+        r["gm"] = c["gp"] / rv if c["gp"] and rv else None
+        r["fcf_m"] = c["fcf"] / rv if c["fcf"] is not None and rv else None
+        r["ni_m"] = c["ni"] / rv if c["ni"] is not None and rv else None
         r["fcf_y"] = c["fcf"] / mcap if mcap and c["fcf"] is not None else None
-        r["ps"] = mcap / c["rev"] if mcap else None
+        r["ps"] = mcap / rv if mcap and rv else None
         r["pe"] = mcap / c["ni"] if mcap and c["ni"] and c["ni"] > 0 else None
-        r["net_cash"] = c["cash"] - c["debt"]
-        r["bal"] = r["net_cash"] / mcap if mcap else None
+        r["net_cash"] = c["cash"] - c["debt"] if rv else None
+        r["bal"] = r["net_cash"] / mcap if mcap and r["net_cash"] is not None else None
+        r["held"], r["req"] = tk in held, tk in requested
+        use_fcf = len(c["fcf_t"]) >= 12 and sum(1 for _, v in c["fcf_t"] if v > 0) / len(c["fcf_t"]) >= 0.8
+        r["own"] = None if tk in NOT_SCORED or not rv else own_history(
+            tk, c, r["fcf_y"] if use_fcf else (1 / r["ps"] if r["ps"] else None), use_fcf)
         rows.append(r)
-        print(f"  {tk}: rev {c['rev'] / 1e9:,.1f}B ({(r['rev_g'] or 0):+.0%}) fcf {c['fcf'] / 1e9 if c['fcf'] else 0:,.1f}B "
-              f"mcap {mcap / 1e9 if mcap else 0:,.0f}B period {c['period']}")
+        print(f"  {tk}: rev {(rv or 0) / 1e9:,.1f}B ({(r['rev_g'] or 0):+.0%}) mcap {mcap / 1e9 if mcap else 0:,.0f}B "
+              f"period {c['period']} own {r['own']['pct'] if r['own'] else '-'}")
 
     scored = [r for r in rows if r["tk"] not in NOT_SCORED]
     keys = dict(growth="rev_g", fcf_margin="fcf_m", fcf_yield="fcf_y", gross_margin="gm", balance="bal")
@@ -264,8 +340,8 @@ def build():
     def p1(v, sign=True):
         return "—" if v is None else (f"{v * 100:+.0f}%" if sign else f"{v * 100:.0f}%")
 
-    def cell(v, txt, good=None):
-        cls = "" if good is None else ("up" if good else "dn")
+    def cell(v, txt, good=None, hm=False):
+        cls = ("" if good is None else ("up" if good else "dn")) + (" hm" if hm else "")
         return f'<td data-v="{-1e18 if v is None else v}" class="{cls}">{txt}</td>'
 
     def scol(s):
@@ -274,22 +350,28 @@ def build():
     trs = ""
     for i, r in enumerate(rows, 1):
         sc = r["score"]
-        bar = (f"<div style='display:flex;align-items:center;gap:8px;justify-content:flex-end'><div style='width:50px;height:7px;"
+        bar = (f"<div style='display:flex;align-items:center;gap:8px;justify-content:flex-end'><div style='width:40px;height:7px;"
                f"background:#2a2a31;border-radius:4px'><div style='width:{sc}%;height:7px;border-radius:4px;background:{scol(sc)}'>"
                f"</div></div><b>{sc}</b></div>") if sc is not None else "—"
-        trs += (f"<tr data-tk='{r['tk']}'><td class='l' title='{esc(r['group'])}'><b>{r['tk']}</b></td>"
+        own = r["own"]
+        owncell = ("<td data-v='-1'>—</td>" if not own else
+                   f"<td data-v='{own['pct']}' class='{'up' if own['pct'] >= 70 else 'dn' if own['pct'] <= 30 else ''}'>"
+                   f"{'Cheap' if own['pct'] >= 70 else 'Pricey' if own['pct'] <= 30 else 'Normal'} {own['pct']}</td>")
+        trs += (f"<tr data-tk='{r['tk']}' class='row'><td class='l' title='{esc(r['group'])}'><b>{r['tk']}</b>{hold_badge(r['tk'], held)}"
+                f"{'<span class=req>MEMBER PICK</span>' if r['req'] else ''}</td>"
                 f"<td data-v='{-1 if sc is None else sc}'>{bar}</td>"
                 f"<td class='l'><span class='pill' style='color:{r['vcol']};border-color:{r['vcol']}55'>{r['verdict']}</span></td>"
                 + cell(r["rev_g"], p1(r["rev_g"]), (r["rev_g"] or 0) > 0)
-                + cell(r["gm"], p1(r["gm"], False))
-                + cell(r["fcf_m"], p1(r["fcf_m"], False), None if r["fcf_m"] is None else r["fcf_m"] > 0)
+                + cell(r["gm"], p1(r["gm"], False), hm=True)
+                + cell(r["fcf_m"], p1(r["fcf_m"], False), None if r["fcf_m"] is None else r["fcf_m"] > 0, hm=True)
                 + cell(r["fcf_y"], "—" if r["fcf_y"] is None else f"{r['fcf_y'] * 100:.1f}%")
-                + cell(r["ps"], "—" if r["ps"] is None else f"{r['ps']:.1f}x")
-                + cell(r["pe"], "—" if r["pe"] is None else (">200x" if r["pe"] > 200 else f"{r['pe']:.0f}x"))
-                + cell(r["net_cash"], b(r["net_cash"]), r["net_cash"] >= 0)
-                + cell(r["mcap"], b(r["mcap"]))
+                + owncell
+                + cell(r["ps"], "—" if r["ps"] is None else f"{r['ps']:.1f}x", hm=True)
+                + cell(r["pe"], "—" if r["pe"] is None else (">200x" if r["pe"] > 200 else f"{r['pe']:.0f}x"), hm=True)
+                + cell(r["net_cash"], b(r["net_cash"]), None if r["net_cash"] is None else r["net_cash"] >= 0, hm=True)
+                + cell(r["mcap"], b(r["mcap"]), hm=True)
                 + cell(r["off_high"], p1(r["off_high"]), None)
-                + f"<td><input type='checkbox' class='cmp' value='{r['tk']}'></td></tr>")
+                + f"<td class='hm'><input type='checkbox' class='cmp' value='{r['tk']}'></td></tr>")
 
     # ---- read
     sc_rows = [r for r in rows if r["score"] is not None]
@@ -307,28 +389,70 @@ def build():
         "<b>Good businesses, beaten-down prices</b> (score 60+, furthest off their 52-week high): "
         + ", ".join(f"{r['tk']} {r['off_high'] * 100:.0f}%" for r in beaten) + ".",
     ]
+    cheap_own = [r for r in sc_rows if r["own"] and r["own"]["pct"] >= 70 and r["score"] >= 50]
+    bullets.append(("<b>Cheap vs their own history</b> (score 50+, cash yield higher than 70% of the past ~10 years): "
+                    + ", ".join(f"{r['tk']} ({r['own']['pct']})" for r in cheap_own) + ".") if cheap_own else
+                   "<b>Cheap vs their own history:</b> no 50+ score name is cheaper than 70% of its own past right now.")
     bullets = [x for x in bullets if x]
 
-    data = dict(rows=[dict(tk=r["tk"], group=r["group"], score=r["score"], parts=r["parts"], verdict=r["verdict"],
+    # ---- what changed since the last update
+    prev_run, prev = prev_snapshot("stocks")
+    chg = []
+    pr = (prev or {}).get("rows", {})
+    for r in rows:
+        o = pr.get(r["tk"])
+        if not o:
+            continue
+        s0, v0, per0, px0, g0 = o
+        if r["period"] and per0 and r["period"].isoformat() != per0:
+            chg.append(f"<b>{r['tk']}</b> reported a new quarter: sales growth {p1(g0)} → <b>{p1(r['rev_g'])}</b>"
+                       + (f", score {s0} → <b>{r['score']}</b>" if s0 is not None and r["score"] is not None else "") + ".")
+        elif r["verdict"] != v0:
+            chg.append(f"<b>{r['tk']}</b> verdict changed: {v0} → <b style='color:{r['vcol']}'>{r['verdict']}</b>.")
+        elif s0 is not None and r["score"] is not None and abs(r["score"] - s0) >= 5:
+            chg.append(f"<b>{r['tk']}</b> score {s0} → <b>{r['score']}</b> (mostly price).")
+    movers = sorted([(r["tk"], r["price"] / pr[r["tk"]][3] - 1) for r in rows if r["tk"] in pr and pr[r["tk"]][3]],
+                    key=lambda x: abs(x[1]), reverse=True)
+    big = [m for m in movers if abs(m[1]) >= 0.07][:4]
+    if big:
+        chg.append("Big price moves: " + ", ".join(f"<span class='{'up' if m > 0 else 'dn'}'>{t} {m:+.0%}</span>" for t, m in big) + ".")
+    if not prev:
+        recent = sorted([r for r in rows if r["filed"] and (dt.date.today() - dt.date.fromisoformat(r["filed"])).days <= 14],
+                        key=lambda r: r["filed"], reverse=True)
+        chg = ["Tracking starts today: score, verdict and new-earnings changes show here from the next update."]
+        if recent:
+            chg.append("Filed in the last 2 weeks: " + ", ".join(f"{r['tk']} ({dt.date.fromisoformat(r['filed']).strftime('%b %-d')})" for r in recent) + ".")
+    save_snapshot("stocks", dict(rows={r["tk"]: [r["score"], r["verdict"], r["period"].isoformat() if r["period"] else None,
+                                                round(r["price"], 2), r["rev_g"]] for r in rows}))
+    changes = changes_box(chg, since_label(prev_run))
+
+    data = dict(rows=[dict(tk=r["tk"], group=r["group"], score=r["score"], parts=r["parts"], verdict=r["verdict"], own=r["own"],
+                           filed=r["filed"], held=r["held"],
                            rev=r["rev"], rev_g=r["rev_g"], gm=r["gm"], fcf=r["fcf"], fcf_m=r["fcf_m"], fcf_y=r["fcf_y"],
                            ps=r["ps"], pe=r["pe"], ni_m=r["ni_m"], net_cash=r["net_cash"], mcap=r["mcap"], price=r["price"],
-                           off_high=r["off_high"], ret1y=r["ret1y"], period=r["period"].isoformat(), hist=r["hist"],
+                           off_high=r["off_high"], ret1y=r["ret1y"], period=r["period"].isoformat() if r["period"] else None, hist=r["hist"],
                            note=NOT_SCORED.get(r["tk"], "")) for r in rows])
     wtxt = " · ".join(f"{k.replace('_', ' ')} {int(v * 100)}%" for k, v in WEIGHTS.items())
+    req_txt = (f"Added from member requests: {', '.join(t for t, _ in MEMBER_REQUESTS)}. " if MEMBER_REQUESTS else "")
     body = f"""
+{changes}
 <div class="read"><div class="k">This week's read · written from the numbers, same rules every update</div><ul>{''.join(f'<li>{x}</li>' for x in bullets)}</ul></div>
 <p class="sub" style="margin-top:12px"><b>This is not a buy list.</b> A high score means "strong business worth your research time", not "buy today".
 Timing and levels live in the Stack Report.</p>
 
 <h2>The board</h2>
-<p class="sub">Click a header to sort. Tick two boxes to compare. All numbers are the last 12 months from each company's SEC filings.</p>
-<div class="tbl" style="max-height:none"><table class="sort" style="font-size:13px"><thead><tr><th class="l">Company</th><th>Score</th><th class="l">Verdict</th><th>Sales growth</th>
-<th>Gross mgn</th><th>FCF mgn</th><th>FCF yield</th><th>P/S</th><th>P/E</th><th>Net cash</th><th>Mkt cap</th>
-<th>Off high</th><th>Compare</th></tr></thead><tbody>{trs}</tbody></table></div>
+<p class="sub">Click a header to sort. <b>Click a row</b> to see why it scored what it did. Tick two boxes to compare. All numbers are the last 12 months from each company's SEC filings.</p>
+<p class="swipe">Phone view hides some columns. Turn sideways for all of them. Tap a row for details.</p>
+<div class="tbl" style="max-height:none"><table class="sort" id="board" style="font-size:12.5px"><thead><tr><th class="l">Company</th><th>Score</th><th class="l">Verdict</th><th>Growth</th>
+<th class="hm">Gross mgn</th><th class="hm">FCF mgn</th><th>FCF yld</th><th title="Today's FCF yield vs the company's own last ~10 years">Vs own past</th><th class="hm">P/S</th><th class="hm">P/E</th><th class="hm">Net cash</th><th class="hm">Mkt cap</th>
+<th>Off high</th><th class="hm">Cmp</th></tr></thead><tbody>{trs}</tbody></table></div>
 
 <div id="cmpbox" style="display:none"><h2 id="cmph">Compare</h2><p class="sub">Same data and rules as the board.</p>
 <div class="two"><div class="tbl" id="cmpt"></div><div><div class="chart" id="cg"></div><div class="legend" id="lg"></div>
 <div class="chart" id="cm" style="margin-top:12px"></div><div class="legend" id="lm"></div></div></div></div>
+
+<div class="card" style="margin-top:14px"><b>Want a stock on the board?</b> Reply in the <b>Tools</b> post in the StacknStep Skool with the ticker.
+We add member requests at each monthly update and tag them <span class="req">MEMBER PICK</span>. {req_txt}</div>
 
 <h2>How the score works</h2>
 <div class="card"><ul style="margin:4px 0;padding-left:18px">
@@ -338,6 +462,8 @@ Timing and levels live in the Stack Report.</p>
 <li><b>Gross margin</b>: sales minus the direct cost of what was sold. Pricing power.</li>
 <li><b>Balance</b>: net cash (cash and short-term investments minus debt) as a share of market value.</li>
 <li>Weights: {wtxt}. Each part is a percentile rank inside this watchlist (0 = worst here, 100 = best here).</li>
+<li><b>Vs own past</b> (not part of the score): today's free-cash-flow yield ranked against the same company's last ~10 years of quarters.
+90 = cheaper than 90% of its own past. Companies that often lose cash use sales yield (1 ÷ price-to-sales) instead.</li>
 <li>Not scored: {'; '.join(f'{k}: {v}' for k, v in NOT_SCORED.items())}</li></ul></div>
 <p class="sub" style="margin-top:22px">Sources: SEC EDGAR company facts (10-K and 10-Q filings), Yahoo Finance (prices).
 Market cap uses diluted shares from the latest quarter. {' '.join(v[1] for v in SHARE_OVERRIDE.values())} Filings can be restated, and some companies label items differently,
@@ -361,6 +487,22 @@ function compare(a,b){const A=R[a],Bb=R[b];$('#cmpbox').style.display='block';$(
  legend($('#lg'),[{name:'Sales growth (12 mo vs prior 12), by quarter',color:'#8c8c99'}]);
  lineChart($('#cm'),{W:620,h:250,yfmt:v=>v+'%',hlines:[{y:0,color:'#ffffff44'}],series:[ser(A,'m',0),ser(Bb,'m',1)]});
  legend($('#lm'),[{name:'Free-cash-flow margin (12 mo), by quarter',color:'#8c8c99'}]);}
+const PN={growth:'Sales growth',fcf_margin:'Cash margin (FCF)',fcf_yield:'Value (FCF yield)',gross_margin:'Gross margin',balance:'Balance sheet'};
+const zc=v=>v>=70?'#2ecc71':v>=50?'#4c9bff':v>=30?'#ffc53d':'#ff5a5f';
+document.querySelectorAll('#board tbody tr.row').forEach(tr=>tr.addEventListener('click',ev=>{
+ if(ev.target.closest('input'))return;const nx=tr.nextElementSibling;if(nx&&nx.classList.contains('det')){nx.remove();return}
+ document.querySelectorAll('#board tr.det').forEach(x=>x.remove());const r=R[tr.dataset.tk];
+ const d=document.createElement('tr');d.className='det';const n=tr.children.length;
+ const bars=r.score==null?`<p class="n">${r.note||'Not scored.'}</p>`:`<div class="bars">`+Object.entries(PN).map(([k,lab])=>{const v=r.parts[k];
+   return `<div>${lab}</div><div class="bar"><i style="width:${v??0}%;background:${v==null?'#444':zc(v)}"></i></div><div style="text-align:right"><b>${v??'—'}</b></div>`}).join('')+`</div>
+   <p class="n" style="margin:8px 0 0">Each bar = rank inside this watchlist (100 = best here). Weights: growth 30%, cash margin 25%, value 20%, gross margin 15%, balance 10%.</p>`;
+ const o=r.own;const ownTxt=o?`<b>${o.pct>=70?'Cheap':o.pct<=30?'Pricey':'Normal'} vs its own past.</b> ${o.metric} is ${o.cur.toFixed(1)}% today, higher than ${o.pct}% of quarters since ${o.since}.`:'Not enough history to compare with its own past.';
+ const vw=tr.closest('.tbl').clientWidth-24;
+ d.innerHTML=`<td colspan="${n}"><div class="two" style="position:sticky;left:12px;width:${vw}px"><div><div class="k" style="margin-bottom:8px">${r.tk} · why it scored ${r.score??'—'}${r.held?' <span class="hold">WE HOLD</span>':''}</div>${bars}
+  <p class="n" style="margin-top:8px">${r.period?'Latest quarter '+r.period+(r.filed?' · filed '+r.filed:''):''}</p></div>
+  <div><div class="k" style="margin-bottom:6px">Cheap or pricey vs its own history</div><p style="margin:0 0 6px;font-size:13.5px">${ownTxt}</p><div class="chart" id="oc"></div></div></div></td>`;
+ tr.after(d);if(o)lineChart(d.querySelector('#oc'),{W:560,h:200,yfmt:v=>v+'%',hlines:[{y:o.cur,label:'today',color:'#f7931a99'}],
+  series:[{name:o.metric,color:'#4c9bff',pts:o.pts,w:2,fmt:v=>v.toFixed(1)+'%'}]})}));
 let picked=[];document.querySelectorAll('.cmp').forEach(cb=>cb.onchange=()=>{if(cb.checked){picked.push(cb.value);if(picked.length>2){const x=picked.shift();
  document.querySelector(`.cmp[value="${x}"]`).checked=false}}else picked=picked.filter(v=>v!==cb.value);
  if(picked.length==2){compare(picked[0],picked[1]);$('#cmpbox').scrollIntoView({behavior:'smooth'})}});

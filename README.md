@@ -20,6 +20,12 @@ If one source fails, that page keeps its last good version and `build.py` exits 
 
 ## Change things
 
+- **Our positions:** edit `positions.json` when we open or close a trade. Those tickers get a WE HOLD badge everywhere,
+  and held stocks not on the watchlist are added to the Stock Quality board automatically.
+- **Member requests:** add `("TICKER", "Group")` to `MEMBER_REQUESTS` in `stocks.py` at the monthly update.
+- **What changed banners:** each run saves a small snapshot to `state/history.json` (committed) and compares with the last one.
+  The scheduled task must commit `docs/` **and** `state/`.
+
 - Watchlist: `WATCHLIST` in `stocks.py`. Score weights: `WEIGHTS`.
 - ETFs: `SECTORS` / `THEMES` in `market.py`.
 - Next halving date: `NEXT_HALVING` in `bitcoin.py`.

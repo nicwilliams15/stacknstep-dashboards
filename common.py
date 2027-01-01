@@ -54,14 +54,14 @@ def fetch(url, name, ua=UA, max_age_h=6, tries=3):
     raise RuntimeError(f"{name}: {err}")
 
 
-def yahoo(ticker, rng="2y", interval="1d"):
+def yahoo(ticker, rng="2y", interval="1d", raw=False):
     """Daily closes [(date, close)] from Yahoo's chart API (split/dividend adjusted when available)."""
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?range={rng}&interval={interval}&events=div,split"
     d = fetch(url, f"yahoo_{ticker}_{rng}_{interval}".replace("^", "_"))
     r = d["chart"]["result"][0]
     ts = r.get("timestamp") or []
     q = r["indicators"]
-    closes = (q.get("adjclose") or [{}])[0].get("adjclose") or q["quote"][0]["close"]
+    closes = q["quote"][0]["close"] if raw else ((q.get("adjclose") or [{}])[0].get("adjclose") or q["quote"][0]["close"])
     out = []
     for t, c in zip(ts, closes):
         if c is None:
@@ -135,13 +135,31 @@ h1{font-size:30px;line-height:1.15;margin:4px 0 6px}h2{font-size:19px;margin:34p
 .tip{position:absolute;pointer-events:none;background:#000d;border:1px solid var(--line);border-radius:8px;
 padding:7px 10px;font-size:12.5px;white-space:nowrap;display:none;z-index:5}
 table{width:100%;border-collapse:collapse;font-size:13.5px}th,td{padding:7px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
-th{color:var(--dim);font-size:11.5px;text-transform:uppercase;letter-spacing:.6px;cursor:pointer;user-select:none;position:sticky;top:0;background:var(--panel)}
+th{color:var(--dim);font-size:11px;text-transform:uppercase;letter-spacing:.4px;cursor:pointer;user-select:none;position:sticky;top:0;background:var(--panel)}
 th:first-child,td:first-child,th.l,td.l{text-align:left}
 .tbl{background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow:auto;max-height:720px}
 tr:hover td{background:#ffffff08}
 .pill{display:inline-block;font-size:11.5px;font-weight:700;border-radius:20px;padding:2px 9px;border:1px solid}
-.two{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:820px){.two{grid-template-columns:1fr}h1{font-size:24px}}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:12px}.two>*,.grid>*{min-width:0}@media(max-width:820px){.two{grid-template-columns:1fr}h1{font-size:24px}}
 footer{color:var(--dim);font-size:12.5px;margin-top:40px;border-top:1px solid var(--line);padding-top:14px}
+.chg{background:linear-gradient(90deg,#f7931a14,transparent);border:1px solid #f7931a44;border-radius:12px;padding:10px 16px;margin:14px 0}
+.chg .k{color:var(--orange)}.chg ul{margin:6px 0 2px;padding-left:18px}.chg li{margin:4px 0}
+.hold{display:inline-block;font-size:10px;font-weight:800;letter-spacing:.5px;color:#000;background:var(--orange);border-radius:5px;padding:1px 5px;margin-left:6px;vertical-align:2px}
+.req{display:inline-block;font-size:10px;font-weight:800;letter-spacing:.5px;color:var(--blue);border:1px solid var(--blue);border-radius:5px;padding:0 4px;margin-left:6px;vertical-align:2px}
+.plain{font-size:17px;line-height:1.55;margin:14px 0 4px}.plain p{margin:4px 0}
+.swipe{display:none;color:var(--dim);font-size:12px;margin:0 0 6px}
+.bars{display:grid;grid-template-columns:130px 1fr 38px;gap:6px 10px;align-items:center;font-size:13px}
+.bar{height:8px;background:#2a2a31;border-radius:4px}.bar i{display:block;height:8px;border-radius:4px}
+tr.det td{background:var(--panel2);white-space:normal;text-align:left}
+@media(max-width:640px){
+ .wrap{padding:14px 12px 50px}h1{font-size:22px}h2{font-size:17px;margin-top:28px}
+ nav.tabs a{margin:0 12px 0 0;font-size:13px}header.top{margin-bottom:14px}
+ .g6{grid-template-columns:repeat(2,1fr)}.v{font-size:20px}.card{padding:11px 12px}
+ table{font-size:12.5px}th,td{padding:6px 7px}
+ td:first-child{position:sticky;left:0;background:var(--panel);z-index:1}th:first-child{left:0;z-index:3}
+ .tbl{max-height:none}.hm{display:none}.swipe{display:block}.plain{font-size:15.5px}
+ .bars{grid-template-columns:100px 1fr 32px}
+}
 """
 
 JS = r"""
@@ -152,7 +170,8 @@ function svgEl(tag,attrs,parent){const e=document.createElementNS('http://www.w3
 /* lineChart(host,{series:[{name,color,pts:[[x,y]],w,dash,fmt}],log,xType:'time'|'num',yfmt,xfmt,marks:[{x,label}],
    hlines:[{y,label,color}],h,ymin,ymax,xmin,xmax}) */
 function lineChart(host,o){
- host.innerHTML='';const W=o.W||1000,H=o.h||380,L=10,R=74,T=14,B=30;
+ host.innerHTML='';const W0=o.W||1000,cw=host.clientWidth-24,W=cw>0?Math.max(320,Math.min(W0,cw)):W0,
+  H=Math.round(Math.max(Math.min(o.h||380,230),(o.h||380)*W/W0)),L=10,R=W<500?58:74,T=14,B=30;
  const svg=svgEl('svg',{viewBox:`0 0 ${W} ${H}`},host);const tip=document.createElement('div');tip.className='tip';host.appendChild(tip);
  let xs=[],ys=[];o.series.forEach(s=>s.pts.forEach(p=>{if(p[1]!=null&&(!o.log||p[1]>0)){xs.push(p[0]);ys.push(p[1])}}));
  if(!xs.length)return;
@@ -197,13 +216,14 @@ function lineChart(host,o){
   tip.style.display='block';const hx=(px/W)*r.width;tip.style.left=(hx>r.width*0.6?hx-tip.offsetWidth-14:hx+14)+'px';tip.style.top='10px'});
  svg.addEventListener('mouseleave',()=>{tip.style.display='none';cross.setAttribute('display','none');dots.forEach(d=>d.setAttribute('display','none'))});
 }
+const isPhone=()=>window.innerWidth<=640;
 function legend(host,items){host.innerHTML=items.map(i=>`<span><i style="background:${i.color}"></i>${i.name}</span>`).join('')}
 /* sortable tables: <table class="sort"> with numeric data-v on cells */
 function sortable(tbl){tbl.querySelectorAll('th').forEach((th,i)=>th.addEventListener('click',()=>{
  const body=tbl.tBodies[0],rows=[...body.rows],dir=th.dataset.dir=th.dataset.dir==='d'?'a':'d';
  rows.sort((r1,r2)=>{const a=r1.cells[i].dataset.v??r1.cells[i].textContent,b=r2.cells[i].dataset.v??r2.cells[i].textContent;
   const na=parseFloat(a),nb=parseFloat(b);const c=(!isNaN(na)&&!isNaN(nb))?na-nb:String(a).localeCompare(String(b));return dir==='d'?-c:c});
- rows.forEach(r=>body.appendChild(r))}))}
+ body.querySelectorAll('tr.det').forEach(r=>r.remove());rows.filter(r=>!r.classList.contains('det')).forEach(r=>body.appendChild(r))}))}
 document.addEventListener('DOMContentLoaded',()=>document.querySelectorAll('table.sort').forEach(sortable));
 """
 
@@ -233,9 +253,76 @@ check it before you act. Sources are listed on each page.</footer>
     print(f"  wrote docs/{fname} ({len(doc) / 1024:.0f} KB)")
 
 
+try:
+    from zoneinfo import ZoneInfo
+    ET = ZoneInfo("America/New_York")
+except Exception:   # noqa: BLE001
+    ET = dt.timezone(dt.timedelta(hours=-5))
+
+
+def now_et():
+    return dt.datetime.now(ET)
+
+
 def now_str():
-    t = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=5)
-    return t.strftime("%b %-d, %Y · %-I:%M %p ET")
+    return now_et().strftime("%b %-d, %Y · %-I:%M %p ET")
+
+
+# ---------------------------------------------------------------------------------------------- what changed
+STATE = os.path.join(HERE, "state", "history.json")   # committed, so each run can compare with the last one
+
+
+def _state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def prev_snapshot(name):
+    """Latest saved snapshot for this page from an EARLIER day than today (ET): (run_date, snap) or (None, None)."""
+    today = now_et().date().isoformat()
+    runs = [r for r in _state().get(name, []) if r["date"] < today]
+    return (runs[-1]["date"], runs[-1]["snap"]) if runs else (None, None)
+
+
+def save_snapshot(name, snap, keep=60):
+    st = _state()
+    today = now_et().date().isoformat()
+    runs = [r for r in st.get(name, []) if r["date"] != today] + [dict(date=today, snap=snap)]
+    st[name] = runs[-keep:]
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    with open(STATE, "w") as f:
+        json.dump(st, f, indent=0, separators=(",", ":"))
+
+
+def changes_box(items, since):
+    if not items:
+        items = ["Nothing major moved since the last update."]
+    return (f'<div class="chg"><div class="k">What changed since {esc(since)}</div><ul>'
+            + "".join(f"<li>{x}</li>" for x in items[:7]) + "</ul></div>")
+
+
+def since_label(run_date):
+    if not run_date:
+        return "yesterday"
+    d = dt.date.fromisoformat(run_date)
+    return "the last update (" + d.strftime("%a %b %-d") + ")"
+
+
+# ---------------------------------------------------------------------------------------------- our positions
+def positions():
+    """{ticker: note} from positions.json (edit that file when we open or close a position)."""
+    try:
+        with open(os.path.join(HERE, "positions.json")) as f:
+            return {p["ticker"].upper(): p.get("note", "") for p in json.load(f)["positions"]}
+    except (OSError, ValueError, KeyError):
+        return {}
+
+
+def hold_badge(tk, held):
+    return f'<span class="hold" title="StacknStep holds this: see the Scorecard">WE HOLD</span>' if tk.upper() in held else ""
 
 
 def ms(d):

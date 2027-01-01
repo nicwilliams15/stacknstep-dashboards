@@ -7,7 +7,7 @@ Score = weighted percentile rank inside this watchlist, so it says "better or wo
 import datetime as dt
 
 from common import (fetch, yahoo, page, now_str, pct, esc, ms, SEC_UA, prev_snapshot, save_snapshot, changes_box,
-                    since_label, positions, hold_badge)
+                    since_label)
 
 WATCHLIST = [
     ("NVDA", "AI chips"), ("AVGO", "AI chips"), ("AMD", "AI chips"), ("MRVL", "AI chips"), ("MU", "Memory"),
@@ -18,11 +18,9 @@ WATCHLIST = [
 ]
 # Share counts the SEC feed can't give us (multi-class reporting). Update once a year from the 10-K.
 SHARE_OVERRIDE = {"V": (1.93e9, "Visa reports shares by class only; we use ~1.93B as-converted class A shares from its 10-K.")}
-NOT_SCORED = {"MSTR": "Bitcoin treasury company: its value is the bitcoin it holds, not its cash flow.",
-              "ASST": "Bitcoin treasury company: its value is the bitcoin it holds, not its cash flow."}
+NOT_SCORED = {"MSTR": "Bitcoin treasury company: its value is the bitcoin it holds, not its cash flow."}
 # Tickers members asked for (added at the monthly update). Format: ("TICKER", "Group"). No member names here.
 MEMBER_REQUESTS = []
-NOT_STOCKS = {"BTC", "ETH", "SOL"}   # positions.json entries that aren't stocks
 
 REV = ["RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues", "SalesRevenueNet",
        "RevenueFromContractWithCustomerIncludingAssessedTax", "RevenuesNetOfInterestExpense"]
@@ -243,16 +241,11 @@ def pctrank(vals, v):
 def build():
     tick = fetch("https://www.sec.gov/files/company_tickers.json", "sec_tickers", ua=SEC_UA, max_age_h=72)
     cik = {r["ticker"]: int(r["cik_str"]) for r in tick.values()}
-    held = positions()
     wl = list(WATCHLIST)
     have = {t for t, _ in wl}
     for t, g in MEMBER_REQUESTS:
         if t not in have:
             wl.append((t, g))
-            have.add(t)
-    for t in held:
-        if t not in have and t not in NOT_STOCKS:
-            wl.append((t, "Our position"))
             have.add(t)
     requested = {t for t, _ in MEMBER_REQUESTS}
     rows = []
@@ -268,7 +261,7 @@ def build():
             print(f"  ! {tk} SEC: {e}")
             c = None
         if not c:
-            if tk not in held and tk not in requested:
+            if tk not in requested:
                 print(f"  ! {tk}: not enough filings")
                 continue
             NOT_SCORED.setdefault(tk, "Not enough SEC filings to score yet.")
@@ -287,7 +280,7 @@ def build():
         r["pe"] = mcap / c["ni"] if mcap and c["ni"] and c["ni"] > 0 else None
         r["net_cash"] = c["cash"] - c["debt"] if rv else None
         r["bal"] = r["net_cash"] / mcap if mcap and r["net_cash"] is not None else None
-        r["held"], r["req"] = tk in held, tk in requested
+        r["req"] = tk in requested
         use_fcf = len(c["fcf_t"]) >= 12 and sum(1 for _, v in c["fcf_t"] if v > 0) / len(c["fcf_t"]) >= 0.8
         r["own"] = None if tk in NOT_SCORED or not rv else own_history(
             tk, c, r["fcf_y"] if use_fcf else (1 / r["ps"] if r["ps"] else None), use_fcf)
@@ -357,7 +350,7 @@ def build():
         owncell = ("<td data-v='-1'>—</td>" if not own else
                    f"<td data-v='{own['pct']}' class='{'up' if own['pct'] >= 70 else 'dn' if own['pct'] <= 30 else ''}'>"
                    f"{'Cheap' if own['pct'] >= 70 else 'Pricey' if own['pct'] <= 30 else 'Normal'} {own['pct']}</td>")
-        trs += (f"<tr data-tk='{r['tk']}' class='row'><td class='l' title='{esc(r['group'])}'><b>{r['tk']}</b>{hold_badge(r['tk'], held)}"
+        trs += (f"<tr data-tk='{r['tk']}' class='row'><td class='l' title='{esc(r['group'])}'><b>{r['tk']}</b>"
                 f"{'<span class=req>MEMBER PICK</span>' if r['req'] else ''}</td>"
                 f"<td data-v='{-1 if sc is None else sc}'>{bar}</td>"
                 f"<td class='l'><span class='pill' style='color:{r['vcol']};border-color:{r['vcol']}55'>{r['verdict']}</span></td>"
@@ -427,7 +420,7 @@ def build():
     changes = changes_box(chg, since_label(prev_run))
 
     data = dict(rows=[dict(tk=r["tk"], group=r["group"], score=r["score"], parts=r["parts"], verdict=r["verdict"], own=r["own"],
-                           filed=r["filed"], held=r["held"],
+                           filed=r["filed"],
                            rev=r["rev"], rev_g=r["rev_g"], gm=r["gm"], fcf=r["fcf"], fcf_m=r["fcf_m"], fcf_y=r["fcf_y"],
                            ps=r["ps"], pe=r["pe"], ni_m=r["ni_m"], net_cash=r["net_cash"], mcap=r["mcap"], price=r["price"],
                            off_high=r["off_high"], ret1y=r["ret1y"], period=r["period"].isoformat() if r["period"] else None, hist=r["hist"],
@@ -498,7 +491,7 @@ document.querySelectorAll('#board tbody tr.row').forEach(tr=>tr.addEventListener
    <p class="n" style="margin:8px 0 0">Each bar = rank inside this watchlist (100 = best here). Weights: growth 30%, cash margin 25%, value 20%, gross margin 15%, balance 10%.</p>`;
  const o=r.own;const ownTxt=o?`<b>${o.pct>=70?'Cheap':o.pct<=30?'Pricey':'Normal'} vs its own past.</b> ${o.metric} is ${o.cur.toFixed(1)}% today, higher than ${o.pct}% of quarters since ${o.since}.`:'Not enough history to compare with its own past.';
  const vw=tr.closest('.tbl').clientWidth-24;
- d.innerHTML=`<td colspan="${n}"><div class="two" style="position:sticky;left:12px;width:${vw}px"><div><div class="k" style="margin-bottom:8px">${r.tk} · why it scored ${r.score??'—'}${r.held?' <span class="hold">WE HOLD</span>':''}</div>${bars}
+ d.innerHTML=`<td colspan="${n}"><div class="two" style="position:sticky;left:12px;width:${vw}px"><div><div class="k" style="margin-bottom:8px">${r.tk} · why it scored ${r.score??'—'}</div>${bars}
   <p class="n" style="margin-top:8px">${r.period?'Latest quarter '+r.period+(r.filed?' · filed '+r.filed:''):''}</p></div>
   <div><div class="k" style="margin-bottom:6px">Cheap or pricey vs its own history</div><p style="margin:0 0 6px;font-size:13.5px">${ownTxt}</p><div class="chart" id="oc"></div></div></div></td>`;
  tr.after(d);if(o)lineChart(d.querySelector('#oc'),{W:560,h:200,yfmt:v=>v+'%',hlines:[{y:o.cur,label:'today',color:'#f7931a99'}],

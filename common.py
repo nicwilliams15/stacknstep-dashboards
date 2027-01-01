@@ -144,7 +144,6 @@ tr:hover td{background:#ffffff08}
 footer{color:var(--dim);font-size:12.5px;margin-top:40px;border-top:1px solid var(--line);padding-top:14px}
 .chg{background:linear-gradient(90deg,#f7931a14,transparent);border:1px solid #f7931a44;border-radius:12px;padding:10px 16px;margin:14px 0}
 .chg .k{color:var(--orange)}.chg ul{margin:6px 0 2px;padding-left:18px}.chg li{margin:4px 0}
-.hold{display:inline-block;font-size:10px;font-weight:800;letter-spacing:.5px;color:#000;background:var(--orange);border-radius:5px;padding:1px 5px;margin-left:6px;vertical-align:2px}
 .req{display:inline-block;font-size:10px;font-weight:800;letter-spacing:.5px;color:var(--blue);border:1px solid var(--blue);border-radius:5px;padding:0 4px;margin-left:6px;vertical-align:2px}
 .plain{font-size:17px;line-height:1.55;margin:14px 0 4px}.plain p{margin:4px 0}
 .swipe{display:none;color:var(--dim);font-size:12px;margin:0 0 6px}
@@ -310,19 +309,6 @@ def since_label(run_date):
     d = dt.date.fromisoformat(run_date)
     return "the last update (" + d.strftime("%a %b %-d") + ")"
 
-
-# ---------------------------------------------------------------------------------------------- our positions
-def positions():
-    """{ticker: note} from positions.json (edit that file when we open or close a position)."""
-    try:
-        with open(os.path.join(HERE, "positions.json")) as f:
-            return {p["ticker"].upper(): p.get("note", "") for p in json.load(f)["positions"]}
-    except (OSError, ValueError, KeyError):
-        return {}
-
-
-def hold_badge(tk, held):
-    return f'<span class="hold" title="StacknStep holds this: see the Scorecard">WE HOLD</span>' if tk.upper() in held else ""
 
 
 def ms(d):

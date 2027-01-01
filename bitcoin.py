@@ -6,8 +6,7 @@ import bisect
 import datetime as dt
 import math
 
-from common import (fetch, page, now_str, ms, esc, prev_snapshot, save_snapshot, changes_box, since_label,
-                    positions, hold_badge)
+from common import (fetch, page, now_str, ms, esc, prev_snapshot, save_snapshot, changes_box, since_label)
 
 HALVINGS = [dt.date(2012, 11, 28), dt.date(2016, 7, 9), dt.date(2020, 5, 11), dt.date(2024, 4, 20)]
 NEXT_HALVING = dt.date(2028, 4, 15)   # estimate: ~every 210,000 blocks (~4 years); moves with block times
@@ -123,7 +122,6 @@ def build():
     dd = price / ath - 1
     since_h = (last_d - HALVINGS[-1]).days
     fg_d, fg_v, fg_c = FG[-1]
-    held = positions()
     scores = cycle_scores(P, rp_map, wma, FG)
     score, parts = scores[-1][1], scores[-1][2]
     sc_map = {d: (sc, pt) for d, sc, pt in scores}
@@ -295,7 +293,7 @@ def build():
         return f'<div class="card"><div class="k">{k}</div><div class="v {cls}">{v}</div><div class="n">{n}</div></div>'
 
     cards = "".join([
-        card("Bitcoin" + hold_badge("BTC", held), f"${price:,.0f}", f"close {last_d.strftime('%b %-d')}"),
+        card("Bitcoin", f"${price:,.0f}", f"close {last_d.strftime('%b %-d')}"),
         card("Realized price", f"${rp:,.0f}", f"price is {gap:+.1%} vs it", "up" if gap >= 0.01 else "dn" if gap <= -0.01 else "yl"),
         card("200-week average", f"${w200:,.0f}", f"price is {wgap:+.0%} vs it", "up" if wgap >= 0 else "dn"),
         card("Off all-time high", f"{dd:.0%}", f"ATH ${ath:,.0f} · {ath_d.strftime('%b %-d, %Y')}", "dn" if dd < -0.2 else ""),

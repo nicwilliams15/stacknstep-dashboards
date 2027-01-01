@@ -6,7 +6,7 @@ returns table. Data: Yahoo Finance daily closes (dividend-adjusted).
 import datetime as dt
 
 from common import (yahoo, page, now_str, ms, pct, esc, ago, ytd_base, prev_snapshot, save_snapshot, changes_box,
-                    since_label, positions, hold_badge)
+                    since_label)
 
 SECTORS = [("XLK", "Tech"), ("XLC", "Communications"), ("XLY", "Consumer Disc."), ("XLF", "Financials"),
            ("XLV", "Health Care"), ("XLI", "Industrials"), ("XLE", "Energy"), ("XLB", "Materials"),
@@ -86,7 +86,6 @@ def build():
     last = spy[-1][0]
     allt = SECTORS + THEMES
     rows, rrg, heat, rel_lines, rots, sers = [], [], [], {}, {}, {}
-    held = positions()
     spy_w = weekly(spy)
     wk_ends = [d for d, _ in spy_w][-9:]
     for tk, name in allt:
@@ -260,11 +259,10 @@ def build():
                 print(f"  ! holding {h}: {e}")
         perf = [x for x in perf if x[1] is not None]
         perf.sort(key=lambda x: x[1], reverse=True)
-        mine = [x for x in perf if x[0] in held and x not in perf[:3]]
-        items = "".join(f"<div style='display:flex;justify-content:space-between'><span><b>{h}</b>{hold_badge(h, held)}</span>"
-                        f"<span class='{'up' if v >= 0 else 'dn'}'>{v:+.1%}</span></div>" for h, v in perf[:3] + mine)
+        items = "".join(f"<div style='display:flex;justify-content:space-between'><span><b>{h}</b></span>"
+                        f"<span class='{'up' if v >= 0 else 'dn'}'>{v:+.1%}</span></div>" for h, v in perf[:3])
         look += (f"<div class='card'><div class='k' style='color:{QUAD[r['q']]}'>{r['q']}</div>"
-                 f"<div style='font-weight:800;font-size:16px;margin:2px 0 8px'>{esc(r['name'])} <span style='color:var(--dim);font-weight:600'>{r['tk']}</span>{hold_badge(r['tk'], held)}</div>"
+                 f"<div style='font-weight:800;font-size:16px;margin:2px 0 8px'>{esc(r['name'])} <span style='color:var(--dim);font-weight:600'>{r['tk']}</span></div>"
                  f"{items}<div class='n' style='margin-top:6px'>Best 1-month moves among its biggest holdings</div></div>")
     qlist = "".join(
         f"<div><div class='k' style='color:{QUAD[q]}'>{q}</div><div style='font-size:13.5px;margin-top:4px'>"
@@ -279,7 +277,7 @@ def build():
         return f'<td data-v="{x:.2f}" class="{cls}">{x:+.1f}{" pts" if rel else "%"}</td>'
 
     trs = "".join(
-        f"<tr data-tk='{r['tk']}'><td class='l'><b>{r['tk']}</b>{hold_badge(r['tk'], held)} <span style='color:var(--dim)'>{esc(r['name'])}</span></td>"
+        f"<tr data-tk='{r['tk']}'><td class='l'><b>{r['tk']}</b> <span style='color:var(--dim)'>{esc(r['name'])}</span></td>"
         f"<td class='l hm'>{r['group']}</td><td class='l' data-v='{['Leading','Improving','Weakening','Lagging'].index(r['q'])}'>"
         f"<span class='pill' style='color:{QUAD[r['q']]};border-color:{QUAD[r['q']]}55'>{r['q']}</span></td>"
         + fp(r["1W"], hm=True) + fp(r["1Wrel"], True) + fp(r["1M"], hm=True) + fp(r["1Mrel"], True) + fp(r["3M"], hm=True) + fp(r["3Mrel"], True)
